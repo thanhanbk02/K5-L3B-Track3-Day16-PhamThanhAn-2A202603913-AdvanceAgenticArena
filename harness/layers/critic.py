@@ -79,16 +79,46 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        if not isinstance(claims, list):
+            return report
+        observed = ctx.observed_text
+        read_docs = [
+            doc for doc in ctx.corpus.docs if doc.body and doc.body in observed
+        ] if ctx.corpus is not None else []
+        kept = []
+        for claim in claims:
+            text = claim.get("text") if isinstance(claim, dict) else None
+            if not isinstance(text, str) or not text.strip():
+                continue
+            if any(text in line for line in observed.splitlines()):
+                kept.append(claim)
+                continue
+
+            # Chỉ cắt tại liên từ; hai nửa vẫn là substring của chữ mô hình.
+            parts = text.split(" và ")
+            for index in range(1, len(parts)):
+                halves = (" và ".join(parts[:index]), " và ".join(parts[index:]))
+                sources = [
+                    [doc for doc in read_docs
+                     if half and any(half in line for line in doc.body.splitlines())]
+                    for half in halves
+                ]
+                pair = next(((a, b) for a in sources[0] for b in sources[1]
+                             if a.doc_id != b.doc_id), None)
+                if pair is not None:
+                    kept.extend({**claim, "text": half, "doc_id": doc.doc_id}
+                                for half, doc in zip(halves, pair))
+                    report["abstain"] = True
+                    report["answer"] = "Các nguồn chưa thống nhất; không đủ căn cứ để kết luận."
+                    break
+
+        report["claims"] = kept
+        report["citations"] = sorted({
+            claim["doc_id"] for claim in kept
+            if isinstance(claim.get("doc_id"), str) and claim["doc_id"]
+        })
+        if not kept:
+            report["abstain"] = True
+            report["answer"] = "Không đủ căn cứ trong tài liệu đã đọc để trả lời."
+        return report
